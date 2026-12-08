@@ -1,10 +1,10 @@
 use chrono::{DateTime, Local, LocalResult, TimeZone, Utc};
-use log::{debug, error, info, warn, Level, LevelFilter, Metadata, Record};
+use log::{Level, LevelFilter, Metadata, Record, debug, error, info, warn};
 use serde::Deserialize;
 use serde_json::from_str;
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{error::Error, fs, str, thread};
 // Add plotters
 use plotters::prelude::*;
@@ -102,8 +102,16 @@ fn parse_hex_color_with_alpha(hex: &str) -> RGBAColor {
 #[derive(Debug, Deserialize, Clone)]
 pub struct ChartData {
     pub title: String,
+    #[serde(default)]
+    pub position_summary: Option<[(String, String); 3]>,
     pub ticker: String,
     pub timeframe: String,
+    /// Display prices in the instrument's native quote units and preserve fractional prices.
+    #[serde(default)]
+    pub native_quote_prices: bool,
+    /// The caller owns delivery and waits for the finished image.
+    #[serde(default)]
+    pub render_only: bool,
     /// Columns describing the data. Typically something like:
     /// `["timestamp", "open", "high", "low", "close", "volume"]`
     pub cols: Vec<String>,
@@ -114,6 +122,8 @@ pub struct ChartData {
     /// Optional colors for each volume bar, e.g. `["#FF0000", "#00FF00", ...]`
     #[serde(default)]
     pub volume_colors: Option<Vec<String>>,
+    #[serde(default)]
+    pub studies: Option<ChartStudies>,
     pub plots: Plots,
     pub desc: String,
     /// Optional chat ID for telegram message
@@ -185,7 +195,87 @@ pub struct VLine {
 }
 
 #[derive(Debug, Deserialize, Clone)]
+pub struct HLine {
+    #[serde(default)]
+    pub dotted_from_ms: Option<i64>,
+    pub price: f64,
+    pub label: String,
+    pub color: String,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct ChartMove {
+    pub from: f64,
+    pub to: f64,
+    pub label: String,
+}
+
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum PathStyle {
+    Step,
+    Dotted,
+    Projected,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct PricePath {
+    pub style: PathStyle,
+    pub color: String,
+    pub label: String,
+    pub extend_right: bool,
+    pub points: Vec<(i64, Option<f64>)>,
+}
+
+impl PricePath {
+    fn segments(&self, first_ts: i64, right: f64) -> Vec<[(f64, f64); 2]> {
+        let mut segments = Vec::new();
+        let mut previous: Option<(f64, f64)> = None;
+        for &(time, price) in &self.points {
+            let x = time.saturating_sub(first_ts) as f64;
+            let current = price
+                .filter(|p| p.is_finite() && *p > 0.0)
+                .map(|p| (x, p.ln()));
+            if let Some((px, py)) = previous {
+                if self.style == PathStyle::Step {
+                    segments.push([(px, py), (x, py)]);
+                    if let Some(point) = current {
+                        segments.push([(x, py), point]);
+                    }
+                } else if let Some(point) = current {
+                    segments.push([(px, py), point]);
+                }
+            }
+            previous = current;
+        }
+        if self.extend_right
+            && let Some(point) = previous
+            && point.0 < right
+        {
+            segments.push([point, (right, point.1)]);
+        }
+        segments
+    }
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct ChartStudies {
+    pub upper: Vec<Option<f64>>,
+    pub middle: Vec<Option<f64>>,
+    pub lower: Vec<Option<f64>>,
+    pub macd_histogram: Vec<Option<f64>>,
+    #[serde(default)]
+    pub grouped: bool,
+}
+
+#[derive(Debug, Deserialize, Clone)]
 pub struct Plots {
+    #[serde(default)]
+    pub paths: Vec<PricePath>,
+    #[serde(default)]
+    pub price_move: Option<ChartMove>,
+    #[serde(default)]
+    pub hlines: Vec<HLine>,
     #[serde(default)]
     pub marks: Vec<Mark>,
     #[serde(default)]
@@ -198,17 +288,47 @@ pub struct Plots {
 /// Returns an error if the timestamp is invalid.
 fn safe_timestamp_to_local(millis: i64) -> Result<DateTime<Local>, Box<dyn Error>> {
     match Utc.timestamp_millis_opt(millis) {
-        LocalResult::Single(utc_dt) => {
-            Ok(utc_dt.with_timezone(&Local))
-        }
+        LocalResult::Single(utc_dt) => Ok(utc_dt.with_timezone(&Local)),
         _ => Err(format!("Invalid timestamp: {}", millis).into()),
     }
 }
 
 /// Sanitize a path component by stripping dangerous characters
 fn sanitize_path_component(s: &str) -> String {
-    s.replace(['/', '\\'], "")
-        .replace("..", "")
+    s.replace(['/', '\\'], "").replace("..", "")
+}
+
+fn native_price(price: f64) -> String {
+    if price == 0.0 {
+        return "0".into();
+    }
+    let mut magnitude = price.abs().log10().floor() as i32;
+    if !(-16..=18).contains(&magnitude) {
+        return format!("{price:.4e}");
+    }
+    let factor = 10_f64.powi(4 - magnitude);
+    let rounded = (price * factor).round() / factor;
+    magnitude = rounded.abs().log10().floor() as i32;
+    let decimals = (4 - magnitude).max(0) as usize;
+    let value = format!("{rounded:.decimals$}");
+    let (whole, frac) = value.split_once('.').unwrap_or((&value, ""));
+    let digits = whole.trim_start_matches('-');
+    let mut out = if whole.starts_with('-') {
+        "-".to_owned()
+    } else {
+        String::new()
+    };
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    if !frac.is_empty() {
+        out.push('.');
+        out.push_str(frac);
+    }
+    out
 }
 
 /// Maximum concurrent chart threads
@@ -416,6 +536,23 @@ fn log_data_summary(data: &ChartData) {
 
 // ─── Actual Chart Handler with Plotters ─────────────────────────────────────────
 
+/// Find the nearest clear row in the price scale for the percentage callout.
+fn move_label_y(midpoint: f64, bottom: f64, top: f64, gap: f64, occupied: &[f64]) -> f64 {
+    let first = midpoint.clamp(bottom + gap, top - gap);
+    let steps = ((top - bottom) / gap).ceil() as usize;
+    for step in 0..=steps {
+        let offset = step as f64 * gap;
+        for y in [first + offset, first - offset] {
+            if (bottom + gap..=top - gap).contains(&y)
+                && occupied.iter().all(|other| (y - other).abs() >= gap)
+            {
+                return y;
+            }
+        }
+    }
+    first
+}
+
 fn handle_chart_request(
     data: &ChartData,
     output_dir: &str,
@@ -468,7 +605,11 @@ fn handle_chart_request(
     for (i, row) in data.data.iter().enumerate() {
         // Phase 3A: Validate row lengths — skip rows with < 5 elements
         if row.len() < 5 {
-            warn!("Skipping row {} with only {} elements (need >= 5)", i, row.len());
+            warn!(
+                "Skipping row {} with only {} elements (need >= 5)",
+                i,
+                row.len()
+            );
             continue;
         }
 
@@ -510,6 +651,59 @@ fn handle_chart_request(
     }
 
     // Phase 5A: Reuse min/max from first loop instead of redundant second pass
+    let levels: Vec<_> = data
+        .plots
+        .hlines
+        .iter()
+        .filter(|line| line.price.is_finite() && line.price > 0.0)
+        .collect();
+    for level in &levels {
+        min_price = min_price.min(level.price);
+        max_price = max_price.max(level.price);
+    }
+    for price in data
+        .plots
+        .paths
+        .iter()
+        .flat_map(|p| &p.points)
+        .filter_map(|(_, v)| *v)
+        .filter(|p| p.is_finite() && *p > 0.0)
+    {
+        min_price = min_price.min(price);
+        max_price = max_price.max(price);
+    }
+    if let Some(studies) = &data.studies {
+        if [
+            &studies.upper,
+            &studies.middle,
+            &studies.lower,
+            &studies.macd_histogram,
+        ]
+        .iter()
+        .any(|series| series.len() != data.data.len())
+        {
+            return Err("misaligned strategy studies".into());
+        }
+        for &price in studies
+            .lower
+            .iter()
+            .chain(&studies.upper)
+            .flatten()
+            .filter(|v| v.is_finite() && **v > 0.0)
+        {
+            min_price = min_price.min(price);
+            max_price = max_price.max(price);
+        }
+    }
+    if let Some(span) = &data.plots.price_move {
+        for price in [span.from, span.to]
+            .into_iter()
+            .filter(|v| v.is_finite() && *v > 0.0)
+        {
+            min_price = min_price.min(price);
+            max_price = max_price.max(price);
+        }
+    }
     let highest_price = max_price;
     let lowest_price = min_price;
 
@@ -522,18 +716,22 @@ fn handle_chart_request(
         .into());
     }
 
-    let min_log_for_chart = lowest_price.ln();
+    let level_margin = if levels.is_empty() {
+        0.0
+    } else {
+        ((highest_price / lowest_price).ln() * 0.055).max(0.001)
+    };
+    let min_log_for_chart = lowest_price.ln() - level_margin;
 
     // Add a bit of padding to the max price (0.2%) to ensure highest candle is visible
     let padding_factor = 1.002;
     let padded_max_price = highest_price * padding_factor;
-    let max_log_for_chart = padded_max_price.ln();
+    let max_log_for_chart = padded_max_price.ln() + level_margin;
 
     // Increase plot dimensions for a larger chart
     let plot_width = 1280;
     let plot_height = 960;
-    let root_area =
-        BitMapBackend::new(&file_path, (plot_width, plot_height)).into_drawing_area();
+    let root_area = BitMapBackend::new(&file_path, (plot_width, plot_height)).into_drawing_area();
     root_area.fill(&WHITE)?;
 
     // Log price range in a clean format
@@ -561,7 +759,10 @@ fn handle_chart_request(
     let header_height = title_height + table_height;
 
     // Split the drawing area into three parts: title, table, and chart
-    let (header_area, chart_area) = root_area.split_vertically(header_height);
+    let (header_area, body_area) = root_area.split_vertically(header_height);
+    let pane_height = if data.studies.is_some() { 188 } else { 0 };
+    let (chart_area, hist_area) =
+        body_area.split_vertically(body_area.dim_in_pixel().1 as i32 - pane_height);
     let (title_area, table_area) = header_area.split_vertically(title_height);
 
     // Apply horizontal margin to the table area (inset from left and right)
@@ -597,8 +798,7 @@ fn handle_chart_request(
     }
 
     let volume_visible_bottom = min_log_for_chart;
-    let volume_visible_top =
-        min_log_for_chart + (0.15 * (max_log_for_chart - min_log_for_chart));
+    let volume_visible_top = min_log_for_chart + (0.15 * (max_log_for_chart - min_log_for_chart));
 
     let log_to_price = |log_val: f64| -> f64 { log_val.exp() };
     let volume_to_log_scale = |vol: f64| -> f64 {
@@ -609,9 +809,8 @@ fn handle_chart_request(
         volume_visible_bottom + (normalized_vol * (volume_visible_top - volume_visible_bottom))
     };
 
-    let millis_since_start = |dt: DateTime<Local>| -> i64 {
-        dt.timestamp_millis() - start_dt.timestamp_millis()
-    };
+    let millis_since_start =
+        |dt: DateTime<Local>| -> i64 { dt.timestamp_millis() - start_dt.timestamp_millis() };
 
     // Calculate millisecond values for start and end points
     let start_millis = 0; // 0 milliseconds since start
@@ -621,8 +820,12 @@ fn handle_chart_request(
     let total_candles = processed_data.len() as f64;
     let candle_duration_ms = (end_millis - start_millis) as f64 / total_candles;
 
-    // Add 3 candles worth of space to the end
-    let padded_end_millis = end_millis as f64 + (candle_duration_ms * 3.0);
+    let right_margin_bars = if levels.is_empty() {
+        3.0
+    } else {
+        (total_candles * 0.25).max(14.0)
+    };
+    let padded_end_millis = end_millis as f64 + candle_duration_ms * right_margin_bars;
 
     debug!(
         "  - Time range converted to milliseconds: {} to {} ms (with padding: {} ms)",
@@ -635,7 +838,10 @@ fn handle_chart_request(
         .margin_bottom(20)
         .set_label_area_size(LabelAreaPosition::Left, 0)
         .set_label_area_size(LabelAreaPosition::Right, 80)
-        .set_label_area_size(LabelAreaPosition::Bottom, 40)
+        .set_label_area_size(
+            LabelAreaPosition::Bottom,
+            if data.studies.is_some() { 4 } else { 40 },
+        )
         .build_cartesian_2d(
             (start_millis as f64)..padded_end_millis,
             min_log_for_chart..max_log_for_chart,
@@ -656,11 +862,7 @@ fn handle_chart_request(
 
     let centered_x = (plot_width as i32 / 2) - (text_width / 2) + (y_axis_width / 2);
 
-    title_area.draw_text(
-        &data.title,
-        &title_style,
-        (centered_x, title_height / 2),
-    )?;
+    title_area.draw_text(&data.title, &title_style, (centered_x, title_height / 2))?;
 
     // Clear the table area with white before we begin
     table_area.fill(&WHITE)?;
@@ -668,7 +870,11 @@ fn handle_chart_request(
     // Create a formatter to convert milliseconds back to readable dates
     let millis_to_datetime = |millis: &f64| -> String {
         let dt = start_dt + chrono::Duration::milliseconds(*millis as i64);
-        dt.format("%m-%d %H:%M").to_string()
+        if data.native_quote_prices {
+            dt.with_timezone(&Utc).format("%m-%d %H:%M").to_string()
+        } else {
+            dt.format("%m-%d %H:%M").to_string()
+        }
     };
 
     // Phase 5D: Pre-compute candle/wick widths before draw loops
@@ -680,7 +886,12 @@ fn handle_chart_request(
         .configure_mesh()
         .light_line_style(RGBColor(235, 235, 235))
         .axis_style(RGBColor(150, 150, 150))
-        .x_labels(16)
+        .x_labels(if data.studies.is_some() { 0 } else { 16 })
+        .x_desc(if data.native_quote_prices && data.studies.is_none() {
+            "UTC"
+        } else {
+            ""
+        })
         .x_label_formatter(&millis_to_datetime)
         .y_labels(8)
         .disable_mesh()
@@ -689,6 +900,9 @@ fn handle_chart_request(
         .y_desc("Price")
         .y_label_formatter(&|y| {
             let actual_price = log_to_price(*y);
+            if data.native_quote_prices {
+                return native_price(actual_price);
+            }
             let rounded_price = if actual_price >= 100000.0 {
                 (actual_price / 500.0).round() * 500.0
             } else if actual_price >= 10000.0 {
@@ -722,10 +936,7 @@ fn handle_chart_request(
             RGBColor(240, 240, 240).stroke_width(1)
         };
         chart_context.draw_series(std::iter::once(PathElement::new(
-            vec![
-                (start_millis as f64, y_pos),
-                (end_millis as f64, y_pos),
-            ],
+            vec![(start_millis as f64, y_pos), (end_millis as f64, y_pos)],
             line_style,
         )))?;
     }
@@ -774,33 +985,29 @@ fn handle_chart_request(
     }
 
     // --- Volume bars (draw behind candles) ---
-    chart_context
-        .draw_series(
-            processed_data
-                .iter()
-                .enumerate()
-                .map(|(idx, (dt, _o, _h, _l, _c, v, _color_hex))| {
-                    let dt_hours = millis_since_start(*dt) as f64;
-                    // Phase 5D: Use pre-computed candle_width
-                    let x0 = dt_hours - (candle_width / 2.0);
-                    let x1 = dt_hours + (candle_width / 2.0);
+    chart_context.draw_series(processed_data.iter().enumerate().map(
+        |(idx, (dt, _o, _h, _l, _c, v, _color_hex))| {
+            let dt_hours = millis_since_start(*dt) as f64;
+            // Phase 5D: Use pre-computed candle_width
+            let x0 = dt_hours - (candle_width / 2.0);
+            let x1 = dt_hours + (candle_width / 2.0);
 
-                    let y_bottom = volume_visible_bottom;
-                    let y_top = volume_to_log_scale(*v);
+            let y_bottom = volume_visible_bottom;
+            let y_top = volume_to_log_scale(*v);
 
-                    let volume_color = data
-                        .volume_colors
-                        .as_ref()
-                        .and_then(|colors| colors.get(idx).cloned())
-                        .map(|color| parse_hex_color(&color))
-                        .unwrap_or_else(|| RGBColor(130, 130, 130));
+            let volume_color = data
+                .volume_colors
+                .as_ref()
+                .and_then(|colors| colors.get(idx).cloned())
+                .map(|color| parse_hex_color(&color))
+                .unwrap_or_else(|| RGBColor(130, 130, 130));
 
-                    Rectangle::new(
-                        [(x0, y_bottom), (x1, y_top)],
-                        volume_color.mix(0.8).filled(),
-                    )
-                }),
-        )?;
+            Rectangle::new(
+                [(x0, y_bottom), (x1, y_top)],
+                volume_color.mix(0.8).filled(),
+            )
+        },
+    ))?;
 
     // Sort data by timestamp to ensure correct order for candle drawing
     processed_data.sort_by(|a, b| a.0.cmp(&b.0));
@@ -825,7 +1032,13 @@ fn handle_chart_request(
         (true, RGBColor(0, 150, 0))
     };
 
-    let formatted_current_price = format_with_commas(current_price);
+    let display_price = |price| {
+        if data.native_quote_prices {
+            native_price(price)
+        } else {
+            format!("${}", format_with_commas(price))
+        }
+    };
 
     // Draw a single horizontal line at the current price level for reference
     chart_context.draw_series(std::iter::once(PathElement::new(
@@ -851,12 +1064,30 @@ fn handle_chart_request(
     };
 
     // Table setup
-    let rows = ["Current Price", "High (in plot)", "% from High"];
-    let table_data = [
-        format!("${}", formatted_current_price),
-        format!("${}", format_with_commas(highest_price)),
-        format!("{:.2}%", percent_from_high),
+    let mut rows = [
+        if data.native_quote_prices {
+            "Signal bar close"
+        } else {
+            "Current Price"
+        },
+        "High (in plot)",
+        "% from High",
     ];
+    let mut table_data = [
+        display_price(current_price),
+        display_price(highest_price),
+        if data.native_quote_prices {
+            format!("{}%", native_price(percent_from_high))
+        } else {
+            format!("{percent_from_high:.2}%")
+        },
+    ];
+    if let Some(summary) = &data.position_summary {
+        for (i, (label, value)) in summary.iter().enumerate() {
+            rows[i] = label.as_str();
+            table_data[i].clone_from(value);
+        }
+    }
 
     // Compute cell sizes
     let cell_h = table_height as f64 / (rows.len() + 1) as f64;
@@ -866,8 +1097,7 @@ fn handle_chart_request(
 
     // Setup for cell drawing
     let cell_padding = 5;
-    let section_width = table_area.get_pixel_range().0.end
-        - table_area.get_pixel_range().0.start;
+    let section_width = table_area.get_pixel_range().0.end - table_area.get_pixel_range().0.start;
     let mid_point = section_width / 2;
 
     // Calculate optimal row height with spacing
@@ -888,11 +1118,7 @@ fn handle_chart_request(
         let row_center = row_pos + (row_height / 2);
 
         // Text color based on data
-        let text_color = if ri == 0 {
-            &last_candle_color
-        } else {
-            &BLACK
-        };
+        let text_color = if ri == 0 { &last_candle_color } else { &BLACK };
 
         // Draw left column cell with padding on all sides
         table_area.draw(&Rectangle::new(
@@ -939,28 +1165,61 @@ fn handle_chart_request(
         last_candle_color.stroke_width(1),
     )))?;
 
+    if let Some(studies) = &data.studies {
+        for (values, ink) in [
+            (&studies.upper, RGBColor(100, 135, 178)),
+            (&studies.middle, RGBColor(151, 168, 190)),
+            (&studies.lower, RGBColor(100, 135, 178)),
+        ] {
+            for j in 1..values.len() {
+                if let (Some(a), Some(b)) = (values[j - 1], values[j])
+                    && a > 0.0
+                    && b > 0.0
+                {
+                    chart_context.draw_series(std::iter::once(PathElement::new(
+                        vec![
+                            (
+                                data.data[j - 1][0] - start_dt.timestamp_millis() as f64,
+                                a.ln(),
+                            ),
+                            (data.data[j][0] - start_dt.timestamp_millis() as f64, b.ln()),
+                        ],
+                        ink.stroke_width(1),
+                    )))?;
+                }
+            }
+        }
+        let title = if studies.grouped {
+            "SCMR · BB (20, 2) · grouped bars use the final hour's reading"
+        } else {
+            "SCMR · BB (20, 2)"
+        };
+        chart_area.draw(&Text::new(
+            title,
+            (15, 16),
+            ("sans-serif", 14).into_font().color(&RGBColor(57, 78, 101)),
+        ))?;
+    }
     // --- Draw the candlestick bodies (no wicks) with consistent spacing ---
 
     // First draw the wicks (thin dark grey rectangles) so they appear behind the candle bodies
-    chart_context.draw_series(
-        processed_data
-            .iter()
-            .map(|(dt, _o, h, l, _c, _v, _color_hex)| {
-                let dt_millis = millis_since_start(*dt) as f64;
+    chart_context.draw_series(processed_data.iter().map(
+        |(dt, _o, h, l, _c, _v, _color_hex)| {
+            let dt_millis = millis_since_start(*dt) as f64;
 
-                // Phase 5D: Use pre-computed wick_width
-                let wick_left = dt_millis - (wick_width / 2.0);
-                let wick_right = dt_millis + (wick_width / 2.0);
+            // Phase 5D: Use pre-computed wick_width
+            let wick_left = dt_millis - (wick_width / 2.0);
+            let wick_right = dt_millis + (wick_width / 2.0);
 
-                let high_log = h.ln();
-                let low_log = l.ln();
+            let high_log = h.ln();
+            let low_log = l.ln();
 
-                Rectangle::new(
-                    [(wick_left, high_log), (wick_right, low_log)],
-                    RGBColor(70, 70, 70).filled(),
-                )
-            }),
-    )?;
+            Rectangle::new(
+                [(wick_left, high_log), (wick_right, low_log)],
+                RGBColor(70, 70, 70).filled(),
+            )
+        },
+    ))?;
 
     // Next draw the candle bodies on top of the wicks
     chart_context.draw_series(
@@ -1010,6 +1269,36 @@ fn handle_chart_request(
         .map(|(dt, _, _, _, _, _, _)| millis_since_start(*dt))
         .collect();
 
+    for path in &data.plots.paths {
+        let color = parse_hex_color(&path.color);
+        let segments = path.segments(first_ts, padded_end_millis);
+        if path.style == PathStyle::Step {
+            chart_context.draw_series(
+                segments
+                    .into_iter()
+                    .map(|p| PathElement::new(p, color.stroke_width(2))),
+            )?;
+        } else {
+            let dash = if path.style == PathStyle::Projected {
+                8
+            } else {
+                3
+            };
+            chart_context.draw_series(segments.into_iter().map(|p| {
+                plotters::element::DashedPathElement::new(p, dash, 4, color.stroke_width(2))
+            }))?;
+            if path.style == PathStyle::Dotted {
+                chart_context.draw_series(path.points.iter().filter_map(|(t, p)| {
+                    let y = p.filter(|p| p.is_finite() && *p > 0.0)?.ln();
+                    Some(Circle::new(
+                        (t.saturating_sub(first_ts) as f64, y),
+                        3,
+                        color.filled(),
+                    ))
+                }))?;
+            }
+        }
+    }
     for mark in &data.plots.marks {
         let mark_time_millis = mark.time - start_dt.timestamp_millis();
         let x = mark_time_millis as f64;
@@ -1024,8 +1313,7 @@ fn handle_chart_request(
                 && (candle_timestamps[pos] - mark_time_millis).abs() < half_candle
             {
                 found = Some(pos);
-            } else if pos > 0
-                && (candle_timestamps[pos - 1] - mark_time_millis).abs() < half_candle
+            } else if pos > 0 && (candle_timestamps[pos - 1] - mark_time_millis).abs() < half_candle
             {
                 found = Some(pos - 1);
             }
@@ -1080,12 +1368,214 @@ fn handle_chart_request(
                 chart_context.draw_series(std::iter::once(Text::new(
                     text.clone(),
                     (x, text_y),
-                    TextStyle::from(("sans-serif", font_size)).color(&color),
+                    TextStyle::from(("sans-serif", font_size))
+                        .color(&color)
+                        .pos(plotters::style::text_anchor::Pos::new(
+                            if idx >= processed_data.len() * 3 / 4 {
+                                plotters::style::text_anchor::HPos::Right
+                            } else {
+                                plotters::style::text_anchor::HPos::Left
+                            },
+                            plotters::style::text_anchor::VPos::Top,
+                        )),
                 )))?;
             }
         }
     }
 
+    // Price levels extend through the candles and into a clear right margin.
+    let mut label_levels: Vec<f64> = Vec::new();
+    let label_gap = (max_log_for_chart - min_log_for_chart) * 0.037;
+    let mut level_labels = Vec::new();
+    for level in &levels {
+        let color = parse_hex_color(&level.color);
+        let y = level.price.ln();
+        let start = start_millis as f64;
+        let split = level.dotted_from_ms.map_or(padded_end_millis, |time| {
+            (time.saturating_sub(first_ts) as f64).clamp(start, padded_end_millis)
+        });
+        if split > start {
+            chart_context.draw_series(std::iter::once(PathElement::new(
+                [(start, y), (split, y)],
+                color.stroke_width(2),
+            )))?;
+        }
+        if split < padded_end_millis {
+            chart_context.draw_series(std::iter::once(
+                plotters::element::DashedPathElement::new(
+                    [(split, y), (padded_end_millis, y)],
+                    2,
+                    5,
+                    color.stroke_width(2),
+                ),
+            ))?;
+        }
+        level_labels.push((level.label.as_str(), level.price, color));
+    }
+    for path in &data.plots.paths {
+        if path.extend_right
+            && !path.label.is_empty()
+            && let Some((_, Some(price))) = path.points.last()
+        {
+            level_labels.push((path.label.as_str(), *price, parse_hex_color(&path.color)));
+        }
+    }
+    let (width, height) = chart_context.plotting_area().dim_in_pixel();
+    let y_pixel = (max_log_for_chart - min_log_for_chart) / f64::from(height.max(1));
+    let x_pixel = (padded_end_millis - start_millis as f64) / f64::from(width.max(1));
+    let margin_width = padded_end_millis - end_millis as f64;
+    let label_x = end_millis as f64 + margin_width * 0.095;
+    level_labels.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let price_levels: Vec<_> = level_labels
+        .iter()
+        .map(|(_, price, _)| price.ln())
+        .collect();
+    for (name, price, color) in level_labels {
+        use plotters::style::text_anchor::{HPos, Pos, VPos};
+        let y = price.ln();
+        let wanted = y + 9.0 * y_pixel;
+        let label_y = label_levels
+            .last()
+            .map_or(wanted, |prior| wanted.min(prior - 16.0 * y_pixel));
+        label_levels.push(label_y);
+        let label = format!("{} {}", name, display_price(price));
+        let font = ("sans-serif", 14).into_font().style(FontStyle::Bold);
+        let style = font.color(&color).pos(Pos::new(HPos::Left, VPos::Center));
+        let (w, h) = chart_area.estimate_text_size(&label, &style)?;
+        chart_context.draw_series(std::iter::once(PathElement::new(
+            [
+                (end_millis as f64 + margin_width * 0.025, y),
+                (label_x - 2.0 * x_pixel, label_y),
+            ],
+            color.stroke_width(1),
+        )))?;
+        chart_context.draw_series(std::iter::once(Rectangle::new(
+            [
+                (
+                    label_x - x_pixel,
+                    label_y - (f64::from(h) / 2.0 + 1.0) * y_pixel,
+                ),
+                (
+                    label_x + (f64::from(w) + 2.0) * x_pixel,
+                    label_y + (f64::from(h) / 2.0 + 1.0) * y_pixel,
+                ),
+            ],
+            WHITE.filled(),
+        )))?;
+        chart_context.draw_series(std::iter::once(Text::new(label, (label_x, label_y), style)))?;
+    }
+
+    if let Some(span) = &data.plots.price_move
+        && span.from > 0.0
+        && span.to > 0.0
+    {
+        use plotters::style::text_anchor::{HPos, Pos, VPos};
+        let ink = RGBColor(54, 73, 108);
+        let y0 = span.from.ln();
+        let y1 = span.to.ln();
+        let space = padded_end_millis - end_millis as f64;
+        let x = end_millis as f64 + space * 0.88;
+        let cap = space * 0.028;
+        let tip = ((max_log_for_chart - min_log_for_chart) * 0.015).min((y1 - y0).abs() * 0.30)
+            * (y1 - y0).signum();
+        if span.label.starts_with("Signal move") || span.label.starts_with("Fill move") {
+            chart_context.draw_series(std::iter::once(
+                plotters::element::DashedPathElement::new(
+                    [(end_millis as f64, y1), (x, y1)],
+                    5,
+                    4,
+                    ink.mix(0.7).stroke_width(1),
+                ),
+            ))?;
+        }
+        chart_context.draw_series([
+            PathElement::new(vec![(x, y0), (x, y1)], ink.stroke_width(2)),
+            PathElement::new(vec![(x - cap, y0), (x + cap, y0)], ink.stroke_width(2)),
+            PathElement::new(
+                vec![(x - cap, y1 - tip), (x, y1), (x + cap, y1 - tip)],
+                ink.stroke_width(2),
+            ),
+        ])?;
+        let midpoint = f64::midpoint(y0, y1);
+        let mut occupied = label_levels;
+        occupied.extend(price_levels);
+        occupied.extend([y0, y1]);
+        let plot_height = f64::from(chart_context.plotting_area().dim_in_pixel().1.max(1));
+        let text_clearance = 16.0 * (max_log_for_chart - min_log_for_chart) / plot_height;
+        let label_y = move_label_y(
+            midpoint,
+            min_log_for_chart,
+            max_log_for_chart,
+            text_clearance,
+            &occupied,
+        );
+        if (label_y - midpoint).abs() > label_gap * 0.1 {
+            // Keep both price endpoints exact, even when they fall on the same pixel.
+            chart_context.draw_series(std::iter::once(PathElement::new(
+                vec![(x, midpoint), (x + cap * 1.6, label_y), (x - cap, label_y)],
+                ink.mix(0.75).stroke_width(1),
+            )))?;
+        }
+        chart_context.draw_series(std::iter::once(Text::new(
+            span.label.clone(),
+            (x - cap * 1.3, label_y),
+            TextStyle::from(("sans-serif", 15).into_font().style(FontStyle::Bold))
+                .color(&ink)
+                .pos(Pos::new(HPos::Right, VPos::Center)),
+        )))?;
+    }
+    if let Some(studies) = &data.studies {
+        let amplitude = studies
+            .macd_histogram
+            .iter()
+            .flatten()
+            .map(|x| x.abs())
+            .fold(0.0_f64, f64::max)
+            .max(1e-12)
+            * 1.12;
+        let mut pane = ChartBuilder::on(&hist_area)
+            .margin(10)
+            .margin_bottom(18)
+            .set_label_area_size(LabelAreaPosition::Right, 80)
+            .set_label_area_size(LabelAreaPosition::Bottom, 34)
+            .build_cartesian_2d(
+                start_millis as f64..padded_end_millis,
+                -amplitude..amplitude,
+            )?;
+        pane.configure_mesh()
+            .disable_mesh()
+            .y_labels(3)
+            .x_labels(9)
+            .light_line_style(RGBColor(235, 235, 235))
+            .x_label_formatter(&millis_to_datetime)
+            .x_desc("UTC")
+            .x_label_style(("sans-serif", 12))
+            .y_label_style(("sans-serif", 11))
+            .draw()?;
+        pane.draw_series(std::iter::once(PathElement::new(
+            vec![(start_millis as f64, 0.0), (padded_end_millis, 0.0)],
+            RGBColor(145, 150, 155),
+        )))?;
+        for (i, value) in studies.macd_histogram.iter().enumerate() {
+            if let Some(y) = value {
+                let x = data.data[i][0] - start_dt.timestamp_millis() as f64;
+                let ink = if *y >= 0.0 {
+                    RGBColor(45, 151, 121)
+                } else {
+                    RGBColor(197, 86, 94)
+                };
+                pane.draw_series(std::iter::once(Rectangle::new(
+                    [(x - candle_width / 2.0, 0.0), (x + candle_width / 2.0, *y)],
+                    ink.filled(),
+                )))?;
+            }
+        }
+        hist_area.draw(&Text::new(
+            "MACD histogram (12, 26, 9)",
+            (15, 13),
+            ("sans-serif", 14).into_font().color(&RGBColor(57, 78, 101)),
+        ))?;
+    }
     // Present and save the result
     root_area.present()?;
 
@@ -1093,6 +1583,10 @@ fn handle_chart_request(
         "[{}] Chart processing complete. Saved to: {}",
         now, file_path
     );
+
+    if data.render_only {
+        return Ok(());
+    }
 
     // Phase 4B: Send notification using shared ZMQ context
     if let Err(e) = send_telegram_notification(zmq_ctx, data, &file_path) {
@@ -1103,10 +1597,7 @@ fn handle_chart_request(
             (_, Some(list)) => format!("subscriber_list: {}", list),
             _ => "default destination".to_string(),
         };
-        info!(
-            "[{}] Telegram notification sent to {}",
-            now, destination
-        );
+        info!("[{}] Telegram notification sent to {}", now, destination);
     }
 
     Ok(())
@@ -1155,7 +1646,60 @@ fn send_telegram_notification(
 }
 
 #[cfg(test)]
+mod native_price_tests {
+    #[test]
+    fn labels_quote_prices_without_currency_or_integer_rounding() {
+        for (price, expected) in [
+            (0.000023451, "0.000023451"),
+            (0.98321, "0.98321"),
+            (70299.0, "70,299"),
+            (68501.2335, "68,501"),
+            (1000000.1, "1,000,000"),
+            (1200.5, "1,200.5"),
+            (0.0, "0"),
+        ] {
+            assert_eq!(super::native_price(price), expected);
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    #[test]
+    fn stop_steps_are_effective_from_their_timestamp_and_end_when_cleared() {
+        let path = super::PricePath {
+            style: super::PathStyle::Step,
+            color: String::new(),
+            label: String::new(),
+            extend_right: true,
+            points: vec![
+                (100, Some(90.0)),
+                (102, Some(95.0)),
+                (105, None),
+                (108, Some(88.0)),
+            ],
+        };
+        let steps = path.segments(100, 15.0);
+        assert_eq!(
+            steps,
+            vec![
+                [(0., 90_f64.ln()), (2., 90_f64.ln())],
+                [(2., 90_f64.ln()), (2., 95_f64.ln())],
+                [(2., 95_f64.ln()), (5., 95_f64.ln())],
+                [(8., 88_f64.ln()), (15., 88_f64.ln())]
+            ]
+        );
+    }
+    #[test]
+    fn move_callout_clears_entry_and_stop_levels_even_at_break_even() {
+        let occupied = [5.0, 5.005, 5.18, 5.6];
+        for midpoint in [5.0, 5.0025] {
+            let label = super::move_label_y(midpoint, 3.0, 9.0, 0.2, &occupied);
+            assert!(occupied.iter().all(|y| (label - y).abs() >= 0.18));
+        }
+        assert_eq!(super::move_label_y(6.5, 3.0, 9.0, 0.2, &occupied), 6.5);
+    }
+
     use super::*;
 
     fn minimal_chart_data_json(extra_fields: &str) -> String {
