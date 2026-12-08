@@ -27,9 +27,9 @@ A high-performance chart rendering service for financial data built in Rust. Thi
 ### Building
 
 ```bash
-git clone https://github.com/yourusername/corky-charts.git
+git clone https://github.com/Bwahharharrr/corky-charts.git
 cd corky-charts
-cargo build --release
+cargo build --release --locked
 ```
 
 ## Configuration
