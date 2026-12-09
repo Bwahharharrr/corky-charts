@@ -17,6 +17,7 @@ _/        \\
 
 [corky]
 is_corky_package = true
+qubes_autostart = true
 
 
 [dependencies]
@@ -29,6 +30,9 @@ plotters = "0.3.5"
 plotters-bitmap = "0.3.5"
 dirs = "5.0.1"
 log = { version = "0.4", features = ["std"] }
+
+[dev-dependencies]
+tempfile = "3"
 
 [profile.release]
 opt-level = 3

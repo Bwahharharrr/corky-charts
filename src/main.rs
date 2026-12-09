@@ -3,6 +3,7 @@ use log::{Level, LevelFilter, Metadata, Record, debug, error, info, warn};
 use serde::Deserialize;
 use serde_json::from_str;
 use std::panic::AssertUnwindSafe;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{error::Error, fs, str, thread};
@@ -22,21 +23,10 @@ struct Config {
     charts: Option<ChartsConfig>,
 }
 
-/// Gets the output directory from the configuration file
-/// Returns an error if the directory is not specified in the config
-fn get_output_directory() -> Result<String, Box<dyn Error>> {
-    // Get the home directory using the dirs crate
-    let home_dir = dirs::home_dir().ok_or("Could not find home directory")?;
-    let config_path = home_dir.join(".corky").join("config.toml");
-
-    // Check if the config file exists
-    if !config_path.exists() {
-        return Err("Config file ~/.corky/config.toml not found".into());
-    }
-
-    // Read and parse the TOML file
+fn get_output_directory(config_path: &Path) -> Result<String, Box<dyn Error>> {
     let config_content = fs::read_to_string(config_path)?;
-    let config: Config = toml::from_str(&config_content)?;
+    let config: Config =
+        toml::from_str(&config_content).map_err(|_| "invalid chart output configuration")?;
 
     // Check if the charts section exists and has a directory
     match config.charts {
@@ -70,6 +60,24 @@ fn parse_hex_color(hex: &str) -> RGBColor {
     }
     // Default to gray if parsing fails
     RGBColor(128, 128, 128)
+}
+
+fn candle_wick_color(volume_spike_candles: bool, candle_color: &str) -> RGBColor {
+    if volume_spike_candles {
+        parse_hex_color(candle_color)
+    } else {
+        RGBColor(70, 70, 70)
+    }
+}
+
+fn price_study_label(volume_spike_candles: bool, grouped: bool) -> &'static str {
+    if volume_spike_candles {
+        "Volume spikes · BB (20, 2)"
+    } else if grouped {
+        "SCMR · BB (20, 2) · grouped bars use the final hour's reading"
+    } else {
+        "SCMR · BB (20, 2)"
+    }
 }
 
 /// Parse hex color with alpha channel support (e.g., "#FF000020")
@@ -109,6 +117,8 @@ pub struct ChartData {
     /// Display prices in the instrument's native quote units and preserve fractional prices.
     #[serde(default)]
     pub native_quote_prices: bool,
+    #[serde(default)]
+    pub volume_spike_candles: bool,
     /// The caller owns delivery and waits for the finished image.
     #[serde(default)]
     pub render_only: bool,
@@ -152,6 +162,8 @@ pub struct ChartData {
 /// Marker to be drawn on the chart (e.g., signal indicators)
 #[derive(Debug, Deserialize, Clone)]
 pub struct Mark {
+    #[serde(default)]
+    pub shape: Option<String>,
     /// Timestamp in milliseconds (candle timestamp)
     pub time: i64,
     /// "above" or "below" the candle
@@ -417,10 +429,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     // Phase 6: Initialize structured logging
     setup_logger();
 
-    // Get the output directory from config file
-    let output_dir = get_output_directory()?;
-
-    info!("[INIT] Using output directory: {}", output_dir);
+    let config_path = dirs::home_dir()
+        .ok_or("Could not find home directory")?
+        .join(".corky/config.toml");
+    let initial_directory = get_output_directory(&config_path)?;
+    info!("[INIT] Using output directory: {}", initial_directory);
 
     let context = zmq::Context::new();
     let socket = context.socket(zmq::DEALER)?;
@@ -467,7 +480,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
                         // Phase 5B: Use Arc instead of clone
                         let chart_data = Arc::new(req.2);
-                        let output_dir_clone = output_dir.clone();
+                        let config_path = config_path.clone();
                         let zmq_ctx_clone = Arc::clone(&zmq_ctx);
 
                         ACTIVE_THREADS.fetch_add(1, Ordering::SeqCst);
@@ -475,7 +488,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                         thread::spawn(move || {
                             // Phase 2: Wrap in catch_unwind for panic protection
                             let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                                handle_chart_request(&chart_data, &output_dir_clone, &zmq_ctx_clone)
+                                handle_chart_request(&chart_data, &config_path, &zmq_ctx_clone)
                             }));
 
                             ACTIVE_THREADS.fetch_sub(1, Ordering::SeqCst);
@@ -555,7 +568,7 @@ fn move_label_y(midpoint: f64, bottom: f64, top: f64, gap: f64, occupied: &[f64]
 
 fn handle_chart_request(
     data: &ChartData,
-    output_dir: &str,
+    config_path: &Path,
     zmq_ctx: &zmq::Context,
 ) -> Result<(), Box<dyn Error>> {
     let now = Local::now().format("%Y-%m-%d %H:%M:%S");
@@ -573,7 +586,8 @@ fn handle_chart_request(
     }
 
     // Phase 3G: Propagate directory creation errors
-    fs::create_dir_all(output_dir)?;
+    let output_dir = get_output_directory(config_path)?;
+    fs::create_dir_all(&output_dir)?;
 
     // Phase 3F: Sanitize file path components
     let file_path = match &data.image_filename {
@@ -1004,7 +1018,11 @@ fn handle_chart_request(
 
             Rectangle::new(
                 [(x0, y_bottom), (x1, y_top)],
-                volume_color.mix(0.8).filled(),
+                if data.volume_spike_candles {
+                    volume_color.filled()
+                } else {
+                    volume_color.mix(0.8).filled()
+                },
             )
         },
     ))?;
@@ -1189,11 +1207,7 @@ fn handle_chart_request(
                 }
             }
         }
-        let title = if studies.grouped {
-            "SCMR · BB (20, 2) · grouped bars use the final hour's reading"
-        } else {
-            "SCMR · BB (20, 2)"
-        };
+        let title = price_study_label(data.volume_spike_candles, studies.grouped);
         chart_area.draw(&Text::new(
             title,
             (15, 16),
@@ -1203,23 +1217,25 @@ fn handle_chart_request(
     // --- Draw the candlestick bodies (no wicks) with consistent spacing ---
 
     // First draw the wicks (thin dark grey rectangles) so they appear behind the candle bodies
-    chart_context.draw_series(processed_data.iter().map(
-        |(dt, _o, h, l, _c, _v, _color_hex)| {
-            let dt_millis = millis_since_start(*dt) as f64;
+    chart_context.draw_series(
+        processed_data
+            .iter()
+            .map(|(dt, _o, h, l, _c, _v, color_hex)| {
+                let dt_millis = millis_since_start(*dt) as f64;
 
-            // Phase 5D: Use pre-computed wick_width
-            let wick_left = dt_millis - (wick_width / 2.0);
-            let wick_right = dt_millis + (wick_width / 2.0);
+                // Phase 5D: Use pre-computed wick_width
+                let wick_left = dt_millis - (wick_width / 2.0);
+                let wick_right = dt_millis + (wick_width / 2.0);
 
-            let high_log = h.ln();
-            let low_log = l.ln();
+                let high_log = h.ln();
+                let low_log = l.ln();
 
-            Rectangle::new(
-                [(wick_left, high_log), (wick_right, low_log)],
-                RGBColor(70, 70, 70).filled(),
-            )
-        },
-    ))?;
+                Rectangle::new(
+                    [(wick_left, high_log), (wick_right, low_log)],
+                    candle_wick_color(data.volume_spike_candles, color_hex).filled(),
+                )
+            }),
+    )?;
 
     // Next draw the candle bodies on top of the wicks
     chart_context.draw_series(
@@ -1333,6 +1349,14 @@ fn handle_chart_request(
             };
 
             let color = parse_hex_color(&mark.color);
+            if mark.shape.as_deref() == Some("circle") {
+                chart_context.draw_series(std::iter::once(Circle::new(
+                    (x, y),
+                    5,
+                    color.stroke_width(2),
+                )))?;
+                continue;
+            }
             let triangle_half_width = marker_candle_width / 3.0 * size;
             let triangle_height = offset / 2.0;
 
@@ -1718,6 +1742,49 @@ mod tests {
             }}"#,
             extra = extra_fields
         )
+    }
+
+    #[test]
+    fn spike_candles_use_volume_colors_for_wicks_and_the_matching_study_legend() {
+        for (hex, ink) in [
+            ("#999999", RGBColor(153, 153, 153)),
+            ("#18874b", RGBColor(24, 135, 75)),
+            ("#c83b45", RGBColor(200, 59, 69)),
+        ] {
+            assert_eq!(candle_wick_color(true, hex), ink);
+            assert_eq!(candle_wick_color(false, hex), RGBColor(70, 70, 70));
+        }
+        assert_eq!(price_study_label(true, false), "Volume spikes · BB (20, 2)");
+        assert_eq!(price_study_label(false, false), "SCMR · BB (20, 2)");
+    }
+
+    #[test]
+    fn renders_each_request_in_the_current_configured_directory() {
+        let scratch = tempfile::tempdir().unwrap();
+        let config = scratch.path().join("config.toml");
+        let replacement = scratch.path().join("replacement.toml");
+        let context = zmq::Context::new();
+        let mut chart: ChartData = serde_json::from_str(&minimal_chart_data_json("")).unwrap();
+        chart.render_only = true;
+        chart.data = vec![
+            vec![1_790_000_000_000., 20., 23., 18., 22., 5.],
+            vec![1_790_000_300_000., 22., 25., 19., 24., 9.],
+        ];
+        for (directory, filename) in [("before", "first.png"), ("after", "second.png")] {
+            let target = scratch.path().join(directory);
+            fs::write(
+                &replacement,
+                format!("[charts]\ndirectory = '{}'\n", target.display()),
+            )
+            .unwrap();
+            fs::rename(&replacement, &config).unwrap();
+            chart.image_filename = Some(filename.into());
+            handle_chart_request(&chart, &config, &context).unwrap();
+            let png = fs::read(target.join(filename)).unwrap();
+            assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+            assert!(png.ends_with(b"IEND\xaeB\x60\x82"));
+        }
+        assert!(!scratch.path().join("before/second.png").exists());
     }
 
     #[test]
