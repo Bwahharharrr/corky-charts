@@ -1,3 +1,4 @@
+use std::io::IsTerminal;
 use chrono::{DateTime, Local, LocalResult, TimeZone, Utc};
 use log::{Level, LevelFilter, Metadata, Record, debug, error, info, warn};
 use serde::Deserialize;
@@ -109,6 +110,8 @@ fn parse_hex_color_with_alpha(hex: &str) -> RGBAColor {
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct ChartData {
+    #[serde(default)]
+    pub alert_id: Option<String>,
     pub title: String,
     #[serde(default)]
     pub position_summary: Option<[(String, String); 3]>,
@@ -349,9 +352,43 @@ const MAX_CONCURRENT_CHARTS: usize = 4;
 
 // ─── Logger ─────────────────────────────────────────────────────────────────
 
+fn stdout_is_journal() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Some(stream) = std::env::var_os("JOURNAL_STREAM") else {
+            return false;
+        };
+        let Ok(fd) = std::fs::metadata("/proc/self/fd/1") else {
+            return false;
+        };
+        stream
+            .to_str()
+            .is_some_and(|s| s == format!("{}:{}", fd.dev(), fd.ino()))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+fn journal_prefix(journal: bool, level: Level) -> &'static str {
+    if !journal {
+        return "";
+    }
+    match level {
+        Level::Error => "<3>",
+        Level::Warn => "<4>",
+        Level::Info => "<6>",
+        Level::Debug | Level::Trace => "<7>",
+    }
+}
+
 fn setup_logger() {
     struct CorkyLogger {
         max_level: LevelFilter,
+        color: bool,
+        journal: bool,
     }
 
     impl log::Log for CorkyLogger {
@@ -364,14 +401,7 @@ fn setup_logger() {
                 return;
             }
 
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default();
-            let secs = now.as_secs() % 86400;
-            let h = secs / 3600;
-            let m = (secs % 3600) / 60;
-            let s = secs % 60;
-            let timestamp = format!("{:02}:{:02}:{:02}", h, m, s);
+            let timestamp = Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ");
 
             let msg = record.args().to_string();
 
@@ -401,7 +431,14 @@ fn setup_logger() {
                 Level::Trace => (GRAY, "TRACE"),
             };
 
-            println!("{}{} [{}] {}{}", color, timestamp, prefix, msg, RESET);
+            if self.color {
+                println!("{color}{timestamp} [{prefix}] {msg}{RESET}");
+            } else {
+                println!(
+                    "{}{timestamp} [{prefix}] {msg}",
+                    journal_prefix(self.journal, record.level())
+                );
+            }
         }
 
         fn flush(&self) {}
@@ -419,8 +456,12 @@ fn setup_logger() {
         _ => LevelFilter::Info,
     };
 
-    let _ = log::set_boxed_logger(Box::new(CorkyLogger { max_level: level }))
-        .map(|()| log::set_max_level(level));
+    let _ = log::set_boxed_logger(Box::new(CorkyLogger {
+        max_level: level,
+        color: std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none(),
+        journal: stdout_is_journal(),
+    }))
+    .map(|()| log::set_max_level(level));
 }
 
 // ─── Main Logic ─────────────────────────────────────────────────────────────────
@@ -449,37 +490,22 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     loop {
         let frames = socket.recv_multipart(0)?;
-        let now = Local::now().format("%Y-%m-%d %H:%M:%S");
-
         match frames.get(1).and_then(|f| str::from_utf8(f).ok()) {
             Some(json_str) => {
                 match from_str::<ChartRequest>(json_str) {
                     Ok(req) => {
-                        info!(
-                            "╔══════════════════════════════════════════════════════════════════════"
-                        );
-
-                        info!(
-                            "[{}] ▶ New Chart Request for {} @ {} [{} candles]",
-                            now,
-                            req.2.ticker,
-                            req.2.timeframe,
-                            req.2.data.len()
-                        );
-                        log_data_summary(&req.2);
-
+                        let context = chart_log_context(&req.2);
                         // Phase 2: Concurrent thread limit
                         let current = ACTIVE_THREADS.load(Ordering::SeqCst);
                         if current >= MAX_CONCURRENT_CHARTS {
                             warn!(
-                                "[CHART] Dropping request for {} — {} threads active (max {})",
-                                req.2.ticker, current, MAX_CONCURRENT_CHARTS
+                                "chart request dropped {context} active={current} max={MAX_CONCURRENT_CHARTS}"
                             );
                             continue;
                         }
 
-                        // Phase 5B: Use Arc instead of clone
-                        let chart_data = Arc::new(req.2);
+                        log::debug!("chart request received {context} rows={}", req.2.data.len());
+                        let mut chart_data = req.2;
                         let config_path = config_path.clone();
                         let zmq_ctx_clone = Arc::clone(&zmq_ctx);
 
@@ -488,63 +514,52 @@ fn main() -> Result<(), Box<dyn Error>> {
                         thread::spawn(move || {
                             // Phase 2: Wrap in catch_unwind for panic protection
                             let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                                handle_chart_request(&chart_data, &config_path, &zmq_ctx_clone)
+                                handle_chart_request(&mut chart_data, &config_path, &zmq_ctx_clone)
                             }));
 
                             ACTIVE_THREADS.fetch_sub(1, Ordering::SeqCst);
 
                             match result {
                                 Ok(Ok(())) => {}
-                                Ok(Err(e)) => error!("[CHART] Chart generation failed: {}", e),
-                                Err(_) => error!("[CHART] Chart thread panicked"),
+                                Ok(Err(e)) => error!("chart render failed {context} error={e}"),
+                                Err(_) => error!("chart render panicked {context}"),
                             }
                         });
                     }
                     Err(e) => {
-                        error!("[{}] Failed to parse ChartRequest: {}", now, e);
+                        error!(
+                            "chart request rejected bytes={} line={} column={} category={:?}",
+                            json_str.len(),
+                            e.line(),
+                            e.column(),
+                            e.classify()
+                        );
                     }
                 }
             }
             None => {
-                error!("[{}] Received invalid or missing JSON payload", now);
+                error!(
+                    "chart request missing UTF-8 payload frames={}",
+                    frames.len()
+                );
             }
         }
     }
 }
 
-// ─── Utility: Print Summary ─────────────────────────────────────────────────────
-
-fn log_data_summary(data: &ChartData) {
-    if let (Some(first), Some(last)) = (data.data.first(), data.data.last()) {
-        // Phase 3B: Guard against empty rows
-        if first.is_empty() || last.is_empty() {
-            warn!("       Data rows are empty, cannot summarize.");
-            return;
-        }
-
-        let start_ts = first[0] as i64;
-        let end_ts = last[0] as i64;
-
-        match (
-            safe_timestamp_to_local(start_ts),
-            safe_timestamp_to_local(end_ts),
-        ) {
-            (Ok(start_dt), Ok(end_dt)) => {
-                info!(
-                    "       {} candles from {} to {}",
-                    data.data.len(),
-                    start_dt.format("%Y-%m-%d %H:%M:%S"),
-                    end_dt.format("%Y-%m-%d %H:%M:%S"),
-                );
-                info!("       Desc: {}", data.desc);
-            }
-            _ => {
-                warn!("       Could not parse timestamps for summary");
-            }
-        }
-    } else {
-        info!("       No candle data available.");
+fn chart_log_context(data: &ChartData) -> String {
+    fn bounded(value: &str) -> &str {
+        value
+            .char_indices()
+            .nth(160)
+            .map_or(value, |(i, _)| &value[..i])
     }
+    format!(
+        "alert_id={:?} symbol={:?} timeframe={:?}",
+        bounded(data.alert_id.as_deref().unwrap_or("unassigned")),
+        bounded(&data.ticker),
+        bounded(&data.timeframe)
+    )
 }
 
 // ─── Actual Chart Handler with Plotters ─────────────────────────────────────────
@@ -566,24 +581,67 @@ fn move_label_y(midpoint: f64, bottom: f64, top: f64, gap: f64, occupied: &[f64]
     first
 }
 
+/// Remove each unusable candle and its aligned colors and study samples together.
+fn prepare_chart_rows(data: &mut ChartData) -> Result<(), Box<dyn Error>> {
+    if let Some(studies) = &data.studies {
+        if [
+            &studies.upper,
+            &studies.middle,
+            &studies.lower,
+            &studies.macd_histogram,
+        ]
+        .iter()
+        .any(|series| series.len() != data.data.len())
+        {
+            return Err("misaligned strategy studies".into());
+        }
+    }
+    if data.data.iter().all(|row| row.len() >= 5) {
+        return Ok(());
+    }
+    let usable: Vec<_> = data.data.iter().map(|row| row.len() >= 5).collect();
+    fn align<T>(values: &mut Vec<T>, usable: &[bool]) {
+        let mut positions = usable.iter();
+        values.retain(|_| positions.next().copied().unwrap_or(false));
+    }
+    align(&mut data.data, &usable);
+    align(&mut data.candle_colors, &usable);
+    if let Some(colors) = &mut data.volume_colors {
+        align(colors, &usable);
+    }
+    if let Some(studies) = &mut data.studies {
+        for values in [
+            &mut studies.upper,
+            &mut studies.middle,
+            &mut studies.lower,
+            &mut studies.macd_histogram,
+        ] {
+            align(values, &usable);
+        }
+    }
+    warn!(
+        "chart input has incomplete candles {} skipped={}",
+        chart_log_context(data), usable.len() - data.data.len()
+    );
+    if data.data.is_empty() {
+        return Err("No valid candle data after processing".into());
+    }
+    Ok(())
+}
+
 fn handle_chart_request(
-    data: &ChartData,
+    data: &mut ChartData,
     config_path: &Path,
     zmq_ctx: &zmq::Context,
 ) -> Result<(), Box<dyn Error>> {
-    let now = Local::now().format("%Y-%m-%d %H:%M:%S");
-    info!(
-        "[{}] Processing chart: '{}' with {} candles",
-        now,
-        data.title,
-        data.data.len()
-    );
-
-    // If there's no data, nothing to do
+    let started = std::time::Instant::now();
+    let context = chart_log_context(data);
     if data.data.is_empty() {
-        warn!("No data found for chart: {}", data.title);
+        warn!("chart render skipped {context} reason=empty_input");
         return Ok(());
     }
+
+    prepare_chart_rows(data)?;
 
     // Phase 3G: Propagate directory creation errors
     let output_dir = get_output_directory(config_path)?;
@@ -617,16 +675,6 @@ fn handle_chart_request(
     let mut processed_data = Vec::with_capacity(candle_count);
 
     for (i, row) in data.data.iter().enumerate() {
-        // Phase 3A: Validate row lengths — skip rows with < 5 elements
-        if row.len() < 5 {
-            warn!(
-                "Skipping row {} with only {} elements (need >= 5)",
-                i,
-                row.len()
-            );
-            continue;
-        }
-
         // row: [ts, open, high, low, close, volume] (assuming exactly that structure)
         let ts = row[0] as i64;
         let o = row[1].max(1e-12);
@@ -659,11 +707,6 @@ fn handle_chart_request(
         processed_data.push((dt_local, o, h, l, c, v, color_hex));
     }
 
-    // Phase 3E: Guard against empty processed data (all rows skipped)
-    if processed_data.is_empty() {
-        return Err("No valid candle data after processing".into());
-    }
-
     // Phase 5A: Reuse min/max from first loop instead of redundant second pass
     let levels: Vec<_> = data
         .plots
@@ -687,17 +730,6 @@ fn handle_chart_request(
         max_price = max_price.max(price);
     }
     if let Some(studies) = &data.studies {
-        if [
-            &studies.upper,
-            &studies.middle,
-            &studies.lower,
-            &studies.macd_histogram,
-        ]
-        .iter()
-        .any(|series| series.len() != data.data.len())
-        {
-            return Err("misaligned strategy studies".into());
-        }
         for &price in studies
             .lower
             .iter()
@@ -1603,25 +1635,14 @@ fn handle_chart_request(
     // Present and save the result
     root_area.present()?;
 
-    info!(
-        "[{}] Chart processing complete. Saved to: {}",
-        now, file_path
-    );
+    info!("chart render complete {context} rows={candle_count} first_ms={first_ts} last_ms={last_ts} elapsed_ms={}", started.elapsed().as_millis());
 
     if data.render_only {
         return Ok(());
     }
-
-    // Phase 4B: Send notification using shared ZMQ context
-    if let Err(e) = send_telegram_notification(zmq_ctx, data, &file_path) {
-        error!("[{}] Failed to send telegram notification: {}", now, e);
-    } else {
-        let destination = match (&data.chat_id, &data.subscriber_list) {
-            (Some(chat_id), _) => format!("chat_id: {}", chat_id),
-            (_, Some(list)) => format!("subscriber_list: {}", list),
-            _ => "default destination".to_string(),
-        };
-        info!("[{}] Telegram notification sent to {}", now, destination);
+    match send_telegram_notification(zmq_ctx, data, &file_path) {
+        Ok(()) => info!("chart notification submitted to local broker {context}"),
+        Err(error) => error!("chart notification submission failed {context} error={error}"),
     }
 
     Ok(())
@@ -1745,6 +1766,21 @@ mod tests {
     }
 
     #[test]
+    fn render_context_matches_gateway_id_across_phases_without_captions_or_control_characters() {
+        let mut data: ChartData = serde_json::from_str(&minimal_chart_data_json("")).unwrap();
+        assert!(chart_log_context(&data).contains("unassigned"));
+        data.alert_id = Some("brby|BITFINEX|tBTCUSD|1h|123".into());
+        data.ticker = "line1\nline2".into();
+        data.title = "private-title".into();
+        data.desc = "private-caption".into();
+        let line = chart_log_context(&data);
+        assert!(line.contains("brby|BITFINEX|tBTCUSD|1h|123") && line.contains("line1\\nline2"));
+        assert!(!line.contains('\n') && !line.contains("private-"));
+        data.alert_id = Some("💛".repeat(1_000));
+        assert!(chart_log_context(&data).len() < 800);
+    }
+
+    #[test]
     fn spike_candles_use_volume_colors_for_wicks_and_the_matching_study_legend() {
         for (hex, ink) in [
             ("#999999", RGBColor(153, 153, 153)),
@@ -1756,6 +1792,75 @@ mod tests {
         }
         assert_eq!(price_study_label(true, false), "Volume spikes · BB (20, 2)");
         assert_eq!(price_study_label(false, false), "SCMR · BB (20, 2)");
+    }
+
+    #[test]
+    fn partial_rows_cannot_shift_the_colours_bands_or_macd_of_the_rendered_signal() {
+        assert_chart_survives_partial_rows(&[(1, &[1_790_000_150_000.])]);
+    }
+
+    #[test]
+    fn missing_edge_candles_cannot_remove_the_remaining_signal_chart() {
+        assert_chart_survives_partial_rows(&[(3, &[]), (0, &[])]);
+    }
+
+    fn assert_chart_survives_partial_rows(incomplete: &[(usize, &[f64])]) {
+        let scratch = tempfile::tempdir().unwrap();
+        let config = scratch.path().join("config.toml");
+        fs::write(
+            &config,
+            format!("[charts]\ndirectory = '{}'\n", scratch.path().display()),
+        )
+        .unwrap();
+        let context = zmq::Context::new();
+        let mut clean: ChartData = serde_json::from_str(&minimal_chart_data_json("")).unwrap();
+        clean.render_only = true;
+        clean.volume_spike_candles = true;
+        clean.image_filename = Some("clean.png".into());
+        clean.data = vec![
+            vec![1_790_000_000_000., 0.030, 0.034, 0.029, 0.033, 20.],
+            vec![1_790_000_300_000., 0.033, 0.035, 0.031, 0.032, 3.],
+            vec![1_790_000_600_000., 0.032, 0.033, 0.028, 0.029, 30.],
+        ];
+        clean.candle_colors = ["#18874b", "#999999", "#c83b45"]
+            .map(str::to_owned)
+            .to_vec();
+        clean.volume_colors = Some(clean.candle_colors.clone());
+        clean.studies = Some(ChartStudies {
+            upper: vec![Some(0.034), Some(0.035), Some(0.036)],
+            middle: vec![Some(0.032), Some(0.033), Some(0.034)],
+            lower: vec![Some(0.030), Some(0.031), Some(0.032)],
+            macd_histogram: vec![Some(0.001), Some(0.), Some(-0.002)],
+            grouped: false,
+        });
+        handle_chart_request(&mut clean, &config, &context).unwrap();
+        let mut partial = clean.clone();
+        partial.image_filename = Some("partial.png".into());
+        for &(index, row) in incomplete {
+            partial.data.insert(index, row.to_vec());
+            partial.candle_colors.insert(index, "#000000".into());
+            partial
+                .volume_colors
+                .as_mut()
+                .unwrap()
+                .insert(index, "#000000".into());
+            let studies = partial.studies.as_mut().unwrap();
+            for series in [
+                &mut studies.upper,
+                &mut studies.middle,
+                &mut studies.lower,
+                &mut studies.macd_histogram,
+            ] {
+                series.insert(index, Some(999.));
+            }
+        }
+        handle_chart_request(&mut partial, &config, &context).unwrap();
+        let reference = fs::read(scratch.path().join("clean.png")).unwrap();
+        let recovered = fs::read(scratch.path().join("partial.png")).unwrap();
+        assert!(
+            reference == recovered,
+            "skipping incomplete bars changed the rendered pixels"
+        );
     }
 
     #[test]
@@ -1779,7 +1884,7 @@ mod tests {
             .unwrap();
             fs::rename(&replacement, &config).unwrap();
             chart.image_filename = Some(filename.into());
-            handle_chart_request(&chart, &config, &context).unwrap();
+            handle_chart_request(&mut chart, &config, &context).unwrap();
             let png = fs::read(target.join(filename)).unwrap();
             assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
             assert!(png.ends_with(b"IEND\xaeB\x60\x82"));
